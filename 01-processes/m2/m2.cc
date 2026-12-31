@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <libgen.h>
@@ -85,8 +86,8 @@ int main(int argc, char *argv[]) {
 			mqd_t cr = mq_open(req.reply_mq, O_WRONLY);
 			if (cr != (mqd_t) -1) {
 				p1info rp{};
-				std::strncpy(rp.p1_mq, grandparentMq.c_str(),
-						sizeof rp.p1_mq - 1);
+				std::snprintf(rp.p1_mq, sizeof rp.p1_mq, "%s",
+									grandparentMq.c_str());
 				mq_send(cr, (const char *) &rp, sizeof rp, 0);
 				mq_close(cr);
 			}
