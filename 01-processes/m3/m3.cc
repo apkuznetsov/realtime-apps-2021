@@ -1,68 +1,121 @@
-﻿#include <cstdlib>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
-#include <stdlib.h>
-#include <sys/neutrino.h>
-#include <unistd.h>
-#include <process.h>
-#include <string.h>
+#include <mqueue.h>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
-/* Процесс М3 устанавливает соединение c каналом родительского процесса М2
- * и посылает запрос на получение pid процесса Р1 и chid его канала,
- * затем, после получения ответа (pid и chid),
- * устанавливает соединение с каналом процесса Р1
- * и посылает ему сообщение "Р? loaded".
- * После получения ответа выводит на экран "Р? ОК" и терминируется. */
+/* Lab 1 (POSIX port): P21/P31 (module m3) connect to the parent queue, ask
+   for the P1 queue name, then send "P?1 loaded" to P1 and wait for the
+   acknowledgement before printing "P?1 OK". Analog of m3_qnx.cc: the QNX
+   pid+chid pair is replaced by the P1 queue name (mqueue addressing needs no
+   pid). */
+
+struct request { // our request: reply-to queue + text
+	char reply_mq[64];
+	char text[64];
+};
+struct reply { // variant payload: p1_mq from the parent or ack from P1
+	char p1_mq[64];
+};
+
 int main(int argc, char *argv[]) {
+	if (argc < 3) {
+		std::cout << "usage: m3 <parent_mq> <number>" << std::endl;
+		return EXIT_FAILURE;
+	}
+
+	std::string parentMq = argv[1];
 	std::string pnum = argv[2];
 	std::string pname = "P" + pnum + "1";
 	std::cout << pname << " running" << std::endl;
 
-	int parentChid = atoi(argv[1]); // id канала родительского процесса
+	// Reply queue for both exchanges (replies never interleave: the second
+	// request is sent only after the first reply is consumed).
+	std::string myq = "/rt2021_" + pname + "_" + std::to_string(getpid());
 
-	/* Передача сообщения родителю.
-	 * connectionid — id канала для отправки сообщения.
-	 * Установление соединения с каналом: */
-	int connectionId = ConnectAttach(0, getppid(), parentChid,
-			_NTO_SIDE_CHANNEL, 0);
-	if (connectionId == -1) {
+	mq_attr attr;
+	attr.mq_flags = 0;
+	attr.mq_maxmsg = 8;
+	attr.mq_msgsize = sizeof(request);
+	attr.mq_curmsgs = 0;
+
+	mqd_t q = mq_open(myq.c_str(), O_CREAT | O_RDWR, 0600, &attr);
+	if (q == (mqd_t) -1) {
+		std::cout << pname << " queue create error" << std::endl;
+		return EXIT_FAILURE;
+	}
+
+	/* Request to the parent process (MsgSend with reply buffer). */
+	request req{};
+	std::strncpy(req.reply_mq, myq.c_str(), sizeof req.reply_mq - 1);
+	std::snprintf(req.text, sizeof req.text, "%s sending request",
+			pname.c_str());
+
+	mqd_t parent = mq_open(parentMq.c_str(), O_WRONLY);
+	if (parent == (mqd_t) -1) {
 		std::cout << pname << " connection error" << std::endl;
-		exit(EXIT_FAILURE);
+		mq_close(q);
+		mq_unlink(myq.c_str());
+		return EXIT_FAILURE;
 	}
-
-	// Запрос на получение pid процесса Р1 и chid его канала
-	int replyMsg1[2]; // буфер ответа
-	const char* msg = (pname + " sending request").c_str(); // сообщение процессу серверу
-	if (MsgSend(connectionId, msg, strlen(msg) + 1, // послать сообщение P2
-			replyMsg1, sizeof(replyMsg1)) == -1) {
+	if (mq_send(parent, (const char *) &req, sizeof req, 0) == -1) {
 		std::cout << pname << " msg send error" << std::endl;
-		exit(EXIT_FAILURE);
+		mq_close(parent);
+		mq_close(q);
+		mq_unlink(myq.c_str());
+		return EXIT_FAILURE;
 	}
-	if (replyMsg1 != NULL) {
-		std::cout << pname << " server responded with P1 chid = "
-				<< replyMsg1[0] << " and P1 pid = " << replyMsg1[1]
-				<< std::endl;
-	}
+	mq_close(parent);
 
-	// Установление соединения с каналом P1
-	connectionId = ConnectAttach(0, replyMsg1[1], replyMsg1[0],
-			_NTO_SIDE_CHANNEL, 0);
-	if (connectionId == -1) {
+	/* Waiting for the answer: P1 queue name.
+	   NOTE: Linux mq_receive requires msg_len >= the queue's mq_msgsize
+	   attribute (else EMSGSIZE) — the buffer is the full request size. */
+	request rp{};
+	if (mq_receive(q, (char *) &rp, sizeof rp, nullptr) < 0) {
+		std::cout << pname << " msg receive error" << std::endl;
+		mq_close(q);
+		mq_unlink(myq.c_str());
+		return EXIT_FAILURE;
+	}
+	std::string p1q(rp.reply_mq);
+	std::cout << pname << " server responded with P1 mq = " << p1q
+			<< std::endl;
+
+	/* "P?1 loaded" to P1, waiting for the acknowledgement. */
+	request req2{};
+	std::strncpy(req2.reply_mq, myq.c_str(), sizeof req2.reply_mq - 1);
+	std::snprintf(req2.text, sizeof req2.text, "%s loaded", pname.c_str());
+
+	mqd_t p1 = mq_open(p1q.c_str(), O_WRONLY);
+	if (p1 == (mqd_t) -1) {
 		std::cout << pname << " connection error" << std::endl;
-		exit(EXIT_FAILURE);
+		mq_close(q);
+		mq_unlink(myq.c_str());
+		return EXIT_FAILURE;
 	}
-
-	// Посылка сообщения P1
-	char replyMsg2[512];//буфер ответа
-	std::string temp = pname + " loaded";
-	msg = temp.c_str();
-	if (MsgSend(connectionId, msg, strlen(msg) + 1, // послать сообщение P1
-			replyMsg2, sizeof(replyMsg2)) == -1) {
+	if (mq_send(p1, (const char *) &req2, sizeof req2, 0) == -1) {
 		std::cout << pname << " msg send error" << std::endl;
-		exit(EXIT_FAILURE);
+		mq_close(p1);
+		mq_close(q);
+		mq_unlink(myq.c_str());
+		return EXIT_FAILURE;
 	}
-	if (replyMsg2 != NULL)
-		std::cout << pname << " OK " << std::endl;
+	mq_close(p1);
 
+	request ack{};
+	if (mq_receive(q, (char *) &ack, sizeof ack, nullptr) < 0) {
+		std::cout << pname << " ack receive error" << std::endl;
+		mq_close(q);
+		mq_unlink(myq.c_str());
+		return EXIT_FAILURE;
+	}
+
+	std::cout << pname << " OK" << std::endl;
+
+	mq_close(q);
+	mq_unlink(myq.c_str());
 	return EXIT_SUCCESS;
 }

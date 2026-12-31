@@ -1,11 +1,12 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <sys/socket.h>
-#include <netinet/ip.h>
-#include <arpa/inet.h>
+#include <unistd.h>
 
+/* 572: UDP log service — echo received lines until a bare "OFF\n". */
 struct sockaddr_in local;
 
 int main(int argc, char const *argv[])
@@ -21,17 +22,27 @@ int main(int argc, char const *argv[])
         return -1;
     }
 
-    inet_aton("127.0.0.1", &local.sin_addr);
-    local.sin_port = htons(atoi(argv[1]));
+    int opt = 1;
+    setsockopt(s_id, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+
+    memset(&local, 0, sizeof local);
+    inet_pton(AF_INET, "127.0.0.1", &local.sin_addr);
+    local.sin_port = htons((unsigned short) atoi(argv[1]));
     local.sin_family = AF_INET;
 
-    bind(s_id, (struct sockaddr *) &local, sizeof(local));
+    if (bind(s_id, (struct sockaddr *) &local, sizeof local) == -1) {
+        perror("bind");
+        close(s_id);
+        return -1;
+    }
 
-    int BUFFER_SIZE = 5000;
+    const int BUFFER_SIZE = 5000;
     char buf[BUFFER_SIZE];
 
     while (1) {
-        int len = read(s_id, buf, BUFFER_SIZE);
+        ssize_t len = read(s_id, buf, (size_t) BUFFER_SIZE - 1);
+        if (len <= 0)
+            continue; /* transient read error/empty datagram, keep serving */
         buf[len] = '\0';
         if (strcmp(buf, "OFF\n") == 0)
             break;
@@ -39,5 +50,6 @@ int main(int argc, char const *argv[])
             printf("%s\n", buf);
     }
 
+    close(s_id);
     return 0;
 }

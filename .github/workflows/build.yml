@@ -1,0 +1,33 @@
+name: build
+
+on:
+  push:
+    branches: [main, refactoring]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure POSIX mqueue is mounted
+        run: sudo mount -t mqueue mqueue /dev/mqueue || true
+
+      - name: Build all labs
+        run: |
+          for lab in 01-processes 02-threads 03-realtime-app 04-api-problems; do
+            make -C "$lab" all
+          done
+
+      - name: Smoke lab 4 (API problems)
+        run: bash 04-api-problems/smoke.sh
+
+      - name: Smoke lab 2 (threads)
+        run: bash 02-threads/smoke.sh
+
+      - name: Smoke lab 1 (processes)
+        run: bash 01-processes/smoke.sh
+
+      - name: Smoke lab 3 (real-time app, full 57 s run)
+        run: bash 03-realtime-app/smoke.sh

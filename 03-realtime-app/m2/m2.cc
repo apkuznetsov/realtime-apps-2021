@@ -1,103 +1,87 @@
+#include <cerrno>
+#include <climits>
+#include <csignal>
 #include <cstdlib>
-#include <stdio.h>
-#include <iostream>
+#include <cstring>
 #include <fcntl.h>
-#include <errno.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <pthread.h>
-#include <stdlib.h>
 #include <iostream>
-#include <signal.h>
-#include <sys/siginfo.h>
-#include <stdlib.h>
+#include <libgen.h>
+#include <stdio.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
-#include <signal.h>
-#include <errno.h>
 #include <unistd.h>
-#include <sys/siginfo.h>
-#include <sys/neutrino.h>
 
-volatile bool isReadyToStartTimer = false;
-volatile bool isReadyToStartRead = false;
+/* Lab 3 (POSIX port), module M2 = process P2: the real-time monitor.
+   Creates the named shared memory (the original also fixed: M2 creates it
+   before spawning M1 — audit p.19), spawns P1 (module m1), then samples the
+   shared value with 0.2 s period (POSIX timer + sigwaitinfo instead of the
+   QNX channel pulse) and appends "<p>\t<t>\n" trend lines. At t=57 s the
+   time-over notification thread closes the file, removes the shm object and
+   terminates both processes, as in m2_qnx.cc. */
 
-FILE* trendFile;
+static const int START_TIMER_CODE = -10;
+static const int START_READ_CODE = -11;
+static const char *SHM_NAME = "/sharemap";
+static const double T_END = 57.0;
+static const double SAMPLE_PERIOD = 0.2;
+
+static FILE *trendFile;
+static char *shmAddr = nullptr;
+static size_t shmLen = 32;
+static volatile sig_atomic_t timeOverActive = 0;
 
 void terminateApp(union sigval arg)
 {
+	if (timeOverActive) // the original "immediately terminate everything"
+		return;
+	timeOverActive = 1;
+
 	std::cout << "Terminate all processes" << std::endl;
 
+	fflush(trendFile);
 	fclose(trendFile);
 
-	kill(arg.sival_int, SIGKILL);	// убить M1
-	kill(getpid(), SIGKILL);		// убить M2
+	shm_unlink(SHM_NAME); // remove the named object before exiting
+
+	kill(arg.sival_int, SIGKILL);	// kill M1
+	kill(getpid(), SIGKILL);		// kill M2
 }
 
-void writeToTrendFile(char* y, char* x)
+void writeToTrendFile(const char *y, double x)
 {
-	char line[200] = "";
-
-	strcat(line, y);
-	strcat(line, "\t");
-	strcat(line, x);
-	strcat(line, "\n");
-
-	fputs(line, trendFile);
+	fprintf(trendFile, "%s\t%f\n", y, x);
 }
 
-void raiseStartWorkFlags(int signo, siginfo_t *info, void *over)
+int main()
 {
-	switch (info->si_code)	// si_code – дополнительная информация
-	{
-		case -10:
-			std::cout << "Received signal with code \"READY_TO_START_TIMER\"" << std::endl;
-			isReadyToStartTimer = true;
-			break;
-
-		case -11:
-			std::cout << "Received signal with code \"READY_TO_START_READ\"" << std::endl;
-			isReadyToStartRead = true;
-			break;
-
-		default:			// коды определяемые программистом от -128 до 0 включительно
-			std::cout << "Received signal with unknown code" << std::endl;
-			break;
-	}
-}
-
-int main(int argc, char *argv[]) {
-
 	std::cout << "M2 running" << std::endl;
 
-	sigset_t raiseStartWorkFlagsSigset;			// процесс формирует контролируемый им набор сигналов
-	sigemptyset(&raiseStartWorkFlagsSigset);	// инициализировать набор сигналов, очищая все биты
-	sigaddset(
-			&raiseStartWorkFlagsSigset,			// добавить сигнал, на который будет реагировать процесс
-			SIGUSR1);							// этот сигнал генерируется кодом программиста (не ОС)
+	/* Control codes arrive as queued SIGRTMIN+1 (real-time signals do
+	   not coalesce, unlike legacy SIGUSR1), the tick as SIGUSR2; block
+	   both so sigwaitinfo() dequeues everything deterministically. */
+	sigset_t waitSet;
+	sigemptyset(&waitSet);
+	sigaddset(&waitSet, SIGRTMIN + 1);
+	sigaddset(&waitSet, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &waitSet, NULL);
 
-	struct sigaction raiseStartWorkFlagsSigact;
-	raiseStartWorkFlagsSigact.sa_flags = 0;							// учитывать только последнюю инициацию сигнала
-	raiseStartWorkFlagsSigact.sa_mask = raiseStartWorkFlagsSigset;	// во время обработки этого сигнала, блокировать получения новых сигналов
-	raiseStartWorkFlagsSigact.sa_sigaction = &raiseStartWorkFlags;	// вызвать этот обработчик, при получении такого сигнала
-	sigaction(
-			SIGUSR1,												// когда приходит этот сигнал (его пошлёт M1)
-			&raiseStartWorkFlagsSigact,								// тогда поднять флаги начала считывания данных
-			NULL);
-
-	int sharedmemid = shm_open("/sharemap", O_CREAT | O_RDWR | O_TRUNC, 0);	// создать или присоед. им. память
-	if (sharedmemid == -1)													// если не удалось подключить им. память.
+	/* --- create the named memory (creator role, before spawning M1) --- */
+	int sharedmemid = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0600);
+	if (sharedmemid == -1)
 	{
 		std::cout << "The error occurred while creating share memory" << std::endl;
 		std::cout << strerror(errno) << std::endl;
 		return EXIT_FAILURE;
 	}
-	size_t sharedmemLen = 32;				// длина в байтах
-	ftruncate(sharedmemid, sharedmemLen);	// установка размера памяти
+	if (ftruncate(sharedmemid, shmLen) == -1)
+	{
+		std::cout << "The error occurred while sizing share memory" << std::endl;
+		return EXIT_FAILURE;
+	}
 
-	// char* – указатель на последовательность байтов
-	char* addr = (char*)mmap(							// addr – желательное место в адресном пространстве процесса, куда именованная память должна быть отображена
-			0, sharedmemLen, PROT_WRITE | PROT_READ,
-			MAP_SHARED,									// отображаемая область памяти может разделяться с другими процессами
+	char *addr = (char *) mmap(0, shmLen, PROT_READ | PROT_WRITE, MAP_SHARED,
 			sharedmemid, 0);
 	if (addr == MAP_FAILED)
 	{
@@ -105,50 +89,40 @@ int main(int argc, char *argv[]) {
 		std::cout << strerror(errno) << std::endl;
 		return EXIT_FAILURE;
 	}
+	shmAddr = addr;
 
-	int m1pid = spawnl(
-			P_NOWAIT,					// род. проц. выполняется пар. с дочерним и должен ожидать дочерний проц.
-			"/home/host/m1/x86/o/m1",	// запускаем дочерний процесс на основе модуля M1
-			"/home/host/m1/x86/o/m1", "/home/host/m1/x86/o/m1", NULL);
-	if (m1pid == -1)
+	/* --- spawn M1 next to this binary (dirname(argv[0]) analog of spawnl) --- */
+	char self[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+	if (n <= 0)
+	{
+		std::cout << "The error occurred while resolving own path" << std::endl;
+		return EXIT_FAILURE;
+	}
+	self[n] = '\0';
+	std::string m1path = std::string(dirname(self)) + "/m1";
+
+	pid_t m1pid = fork();
+	if (m1pid == 0)
+	{
+		char *argv[] = { (char *) m1path.c_str(), (char *) SHM_NAME, nullptr };
+		execv(m1path.c_str(), argv);
+		_exit(127);
+	}
+	if (m1pid <= 0)
 	{
 		std::cout << "The error occurred while starting new process" << std::endl;
 		std::cout << strerror(errno) << std::endl;
 		return EXIT_FAILURE;
 	}
 
-	int channid;
-	if ((channid = ChannelCreate(0)) == -1)
-	{
-		std::cout << "The error occurred while creating channel" << std::endl;
-		std::cout << strerror(errno) << std::endl;
-		return EXIT_FAILURE;
-	}
-
-	int connid;
-	if ((connid = ConnectAttach(
-			0,					// ид узла в сети (nd=ND_LOCAL_NODE, если узел местный)
-			0,					// ид процесса-сервера (M1 будет слать себе же)
-			channid,			// ид канала сервера (M1 будет слать себе же)
-			_NTO_SIDE_CHANNEL,	// для гарантии создания соединения с требуемым каналом
-			0					// набор флагов, установка которых определяет поведение соединения по отношению к нитям процесса-клиента
-			)) == -1)
-	{
-		std::cout << "The error occurred while connecting to channel" << std::endl;
-		std::cout << strerror(errno) << std::endl;
-		return EXIT_FAILURE;
-	}
-
-	struct sigevent tickSigevent;		// уведомления таймера
-	SIGEV_PULSE_INIT(					// уведомление типа импульс
-			&tickSigevent,
-			connid,						// импульс будут слаться по каналу M2 самому процессу M2 (нужно для синхронизации)
-			SIGEV_PULSE_PRIO_INHERIT,	// приоритет по-умолчанию
-			-1,							// код импульса не интересует
-			0);							// значение импульса
+	/* --- sampling timer: 0.2 s SIGUSR2 (replaces the QNX pulse) --- */
+	struct sigevent tickSigevent;
+	tickSigevent.sigev_notify = SIGEV_SIGNAL;
+	tickSigevent.sigev_signo = SIGUSR2;
 
 	timer_t tickTimerid;
-	if (timer_create(CLOCK_REALTIME, &tickSigevent, &tickTimerid) == -1)	// таймер будет слать импульсы
+	if (timer_create(CLOCK_REALTIME, &tickSigevent, &tickTimerid) == -1)
 	{
 		std::cout << "The error occurred while creating timer" << std::endl;
 		std::cout << strerror(errno) << std::endl;
@@ -157,18 +131,19 @@ int main(int argc, char *argv[]) {
 
 	struct itimerspec tickTimerProps;
 	tickTimerProps.it_value.tv_sec = 0;
-	tickTimerProps.it_value.tv_nsec = 200000000;
+	tickTimerProps.it_value.tv_nsec = (__syscall_slong_t) (SAMPLE_PERIOD * 1e9);
 	tickTimerProps.it_interval.tv_sec = 0;
-	tickTimerProps.it_interval.tv_nsec = 200000000;
+	tickTimerProps.it_interval.tv_nsec = (__syscall_slong_t) (SAMPLE_PERIOD * 1e9);
 
-	char msg[32];			// сообщение импульса
+	/* --- time-over notification: thread, as in the original (T=57 s) --- */
+	union sigval termVal;
+	termVal.sival_int = m1pid;
 
 	struct sigevent timeoverEvent;
-	SIGEV_THREAD_INIT(
-			&timeoverEvent,	// событие завершения работы приложения
-			terminateApp,	// указатель на функцию, которую нужно запустить как нить
-			m1pid,			// значение, которое передаётся функции, запускаемой как нить
-			NULL);
+	timeoverEvent.sigev_notify = SIGEV_THREAD;
+	timeoverEvent.sigev_notify_function = terminateApp;
+	timeoverEvent.sigev_value = termVal;
+	timeoverEvent.sigev_notify_attributes = NULL;
 
 	timer_t timeoverTimerid;
 	if (timer_create(CLOCK_REALTIME, &timeoverEvent, &timeoverTimerid) == -1)
@@ -179,38 +154,60 @@ int main(int argc, char *argv[]) {
 	}
 
 	struct itimerspec timeoverTimerProps;
-	timeoverTimerProps.it_value.tv_sec = 57;		// сработает через 57 секунд
+	timeoverTimerProps.it_value.tv_sec = (time_t) T_END;	// fires at T
 	timeoverTimerProps.it_value.tv_nsec = 0;
 	timeoverTimerProps.it_interval.tv_sec = 0;
 	timeoverTimerProps.it_interval.tv_nsec = 0;
 
-	trendFile = fopen("/home/host/trend", "wt");
-	char y[sharedmemLen];							// считывать в этот массив из именнованой памяти
-	char x[sizeof(double)];							// аргументов функции будет пройденное время
-	double seconds = 0;								// сколько секунд прошло
+	/* trend next to the binary (instead of the QNX /home/host path) */
+	std::string trendPath = m1path.substr(0, m1path.rfind('/')) + "/trend";
+	trendFile = fopen(trendPath.c_str(), "wt");
+	if (trendFile == NULL)
+	{
+		std::cout << "The error occurred while opening the trend file" << std::endl;
+		std::cout << strerror(errno) << std::endl;
+		return EXIT_FAILURE;
+	}
 
-	while (!isReadyToStartTimer);	// ждать сигнал для запуска таймеров
+	char y[64];
+	double seconds = 0;
+	bool timerStarted = false;
+	bool readAllowed = false;
 
-	timer_settime(					// запустить таймер считывания значений из именованной память
-			tickTimerid,			// запускаемый таймер
-			0,						// относительный таймер
-			&tickTimerProps,		// установка моментов срабатывания таймера
-			NULL					// не возвращать значение предыдущей установки таймера
-	);
-	timer_settime(timeoverTimerid, 0, &timeoverTimerProps, NULL); // запуcтить отсчёт до завершения работы приложения
-
+	/* --- event loop: START_TIMER arms the timers, START_READ allows reading
+	   (the READY_TO_START_* flags of the original), SIGUSR2 samples --- */
 	while (true)
 	{
-		while (!isReadyToStartRead);		// ожидать разрешение от модуля M1 на чтение значения из им. памяти
-
-		strcpy(y, addr);					// копировать результат функции из им. памяти
-		sprintf(x, "%f", seconds);			// преобразовать time в строковое представление – получим x
-		writeToTrendFile(y, x);				// записать тренд в файл
-
-		// заблокировать M2, пока не получит импульс (а импульс шлёт таймер)
-		MsgReceivePulse(channid, &msg, sizeof(msg), NULL);
-
-		seconds += 0.2;	// увеличить счётчик прощедших секунд
+		siginfo_t info;
+		int sig = sigwaitinfo(&waitSet, &info);
+		if (sig == SIGRTMIN + 1 && info.si_code == SI_QUEUE)
+		{
+			switch (info.si_value.sival_int)
+			{
+			case START_TIMER_CODE:
+				std::cout << "Received signal with code \"READY_TO_START_TIMER\"" << std::endl;
+				timer_settime(tickTimerid, 0, &tickTimerProps, NULL);
+				timer_settime(timeoverTimerid, 0, &timeoverTimerProps, NULL);
+				timerStarted = true;
+				break;
+			case START_READ_CODE:
+				std::cout << "Received signal with code \"READY_TO_START_READ\"" << std::endl;
+				readAllowed = true;
+				// first (t=0) sample right away, as the original loop does
+				snprintf(y, sizeof y, "%s", addr);
+				writeToTrendFile(y, seconds);
+				break;
+			default: // programmer-defined codes range -128..0
+				std::cout << "Received signal with unknown code" << std::endl;
+				break;
+			}
+		}
+		else if (sig == SIGUSR2 && timerStarted && readAllowed)
+		{
+			seconds += SAMPLE_PERIOD;
+			snprintf(y, sizeof y, "%s", addr);
+			writeToTrendFile(y, seconds);
+		}
 	}
 
 	return EXIT_SUCCESS;

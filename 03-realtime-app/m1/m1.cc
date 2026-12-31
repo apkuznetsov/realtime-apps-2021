@@ -1,28 +1,37 @@
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <csignal>
 #include <iostream>
-#include <unistd.h>
+#include <mqueue.h>
+#include <string>
 #include <fcntl.h>
-#include <errno.h>
-#include <string.h>
 #include <sys/mman.h>
-#include <limits.h>
-#include <stdio.h>
-#include <math.h>
-#include <stdlib.h>
-#include <sys/neutrino.h>
-#include <sys/netmgr.h>
-#include <sys/types.h>
-#include <pthread.h>
-#include <signal.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Lab 3 (POSIX port), module M1 = process P1: models the physical object
+   parameter p=F(t), publishes each value into the named shared memory with
+   0.05 s period (timer signal, as in m1_qnx.cc). The shared memory is
+   CREATED by M2 before M1 is spawned; M1 only attaches (no O_CREAT/O_TRUNC
+   race of the original pair — audit p.19). Signal codes travel in
+   sigqueue's si_value via a real-time signal (SIGRTMIN+1): legacy signals
+   do not queue, so the two codes sent back-to-back (-10, -11) would
+   coalesce into a single pending instance. */
+
+static const int START_TIMER_CODE = -10; // "timer may start"
+static const int START_READ_CODE = -11;  // "first value published, reading allowed"
 
 double f(double x)
 {
-	return 1.5*(4.8/x-(log(1.5*x))/(4.8*4.8));
+	return 1.5 * (4.8 / x - (log(1.5 * x)) / (4.8 * 4.8));
 }
 
-int main(int argc, char *argv[]) {
-
-	if (argc < 2)	// если процесс не вызван M2
+int main(int argc, char *argv[])
+{
+	if (argc < 2) // the process must be launched by M2 with the shm name
 	{
 		std::cout << "Incorrect number of arguments" << std::endl;
 		return EXIT_FAILURE;
@@ -30,27 +39,19 @@ int main(int argc, char *argv[]) {
 
 	std::cout << "M1 running" << std::endl;
 
-	int tickSigno;						// номера сигнала, не используется, нужен только для вызова sigwait
-	sigset_t tickSigset;
-	sigemptyset(&tickSigset);
-	sigaddset(&tickSigset, SIGUSR2);
-
-	int const START_TIMER_CODE = -10;
-	int const START_READ_CODE = -11;
-
 	pid_t m2pid = getppid();
 
-	int sharedmemid = shm_open("/sharemap", O_CREAT | O_RDWR | O_TRUNC, 0);
+	int sharedmemid = shm_open(argv[1], O_RDWR, 0);
 	if (sharedmemid == -1)
 	{
-		std::cout << "The error occurred while creating share memory" << std::endl;
+		std::cout << "The error occurred while attaching share memory" << std::endl;
 		std::cout << strerror(errno) << std::endl;
 		return EXIT_FAILURE;
 	}
 	size_t sharedmemLen = 32;
-	ftruncate(sharedmemid, sharedmemLen);
 
-	char *addr = (char*)mmap(0, sharedmemLen, PROT_READ | PROT_WRITE, MAP_SHARED, sharedmemid, 0);
+	char *addr = (char *) mmap(0, sharedmemLen, PROT_READ | PROT_WRITE,
+			MAP_SHARED, sharedmemid, 0);
 	if (addr == MAP_FAILED)
 	{
 		std::cout << "The error occurred while mapping shared memory" << std::endl;
@@ -58,8 +59,17 @@ int main(int argc, char *argv[]) {
 		return EXIT_FAILURE;
 	}
 
-	struct sigevent tickSigevent;				// уведомления нити о наступлении SIGUSR2
-	SIGEV_SIGNAL_INIT(&tickSigevent, SIGUSR2);	// создать уведомление
+	/* Own 0.05 s tick: SIGEV_SIGNAL + sigwait (QNX SIGEV_SIGNAL_INIT analog).
+	   The tick signal is blocked so that sigwait can dequeue it. */
+	int tickSigno;
+	sigset_t tickSigset;
+	sigemptyset(&tickSigset);
+	sigaddset(&tickSigset, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &tickSigset, NULL);
+
+	struct sigevent tickSigevent;
+	tickSigevent.sigev_notify = SIGEV_SIGNAL;
+	tickSigevent.sigev_signo = SIGUSR2;
 
 	timer_t tickTimerid;
 	if (timer_create(CLOCK_REALTIME, &tickSigevent, &tickTimerid) == -1)
@@ -69,25 +79,23 @@ int main(int argc, char *argv[]) {
 		return EXIT_FAILURE;
 	}
 
-	struct itimerspec tickTimerProps;				// свойства таймера
+	struct itimerspec tickTimerProps;
 	tickTimerProps.it_value.tv_sec = 0;
-	tickTimerProps.it_value.tv_nsec = 50000000;		// период первого уведомления
+	tickTimerProps.it_value.tv_nsec = 50000000;		// first notification
 	tickTimerProps.it_interval.tv_sec = 0;
-	tickTimerProps.it_interval.tv_nsec = 50000000;	// период последующих уведомлений
+	tickTimerProps.it_interval.tv_nsec = 50000000;	// period
+
+	union sigval code;
 
 	double y = 0;
-	char buf[sharedmemLen];
+	char pub[32];
 	double seconds = 0.0;
+	bool readSignalSent = false;
 
 	timer_settime(tickTimerid, 0, &tickTimerProps, NULL);
 
-	if (SignalKill(				// отправка сигнала родительскому процессу о том, что он может запускать таймер
-			ND_LOCAL_NODE,		// местный узел
-			m2pid,				// ид процесса, которому посылается сигнал
-			0,					// значение ид нити, которой посылается сигнал (не важно)
-			SIGUSR1,			// системный номер посылаемого сигнала
-			START_TIMER_CODE,	// ассоциируемые с сигналом некоторый код и некоторое значение, позволяющие передать вместе с сигналом дополнительную информацию
-			0))					// значение (не важно)
+	code.sival_int = START_TIMER_CODE; // M2 may arm its reading timer
+	if (sigqueue(m2pid, SIGRTMIN + 1, code) == -1)
 	{
 		std::cout << "The error occurred while sending START_TIMER signal" << std::endl;
 		std::cout << strerror(errno) << std::endl;
@@ -97,23 +105,30 @@ int main(int argc, char *argv[]) {
 	while (true)
 	{
 		y = f(seconds);
-		sprintf(buf, "%f", y);	// преобразовать y в строку
-		strcpy(addr, buf);		// копировать результат функции в им. память
+		/* publish like the original (local buffer + forward copy ending
+		   with NUL): snprintf straight into the shm lets glibc put a NUL
+		   at the buffer start first — readers then see an empty value */
+		snprintf(pub, sizeof pub, "%f", y);
+		memcpy(addr, pub, strlen(pub) + 1);
 
-		if (seconds == 0)		// родительский процесс может начинать читать (в им. памяти уже есть запись)
+		if (!readSignalSent) // the value for t=0 is in place: reading allowed
 		{
-			if (SignalKill(ND_LOCAL_NODE, m2pid, 0, SIGUSR1, START_READ_CODE, 0))
+			code.sival_int = START_READ_CODE;
+			if (sigqueue(m2pid, SIGRTMIN + 1, code) == -1)
 			{
 				std::cout << "The error occurred while sending READY_TO_START_READ signal" << std::endl;
 				std::cout << strerror(errno) << std::endl;
 				return EXIT_FAILURE;
 			}
+			readSignalSent = true;
 		}
 
-		sigwait(&tickSigset, &tickSigno);	// ждать, когда пройдёт 0.05 сек
-
-		seconds += 0.05;	// увеличиваем время
+		sigwait(&tickSigset, &tickSigno); // wait the 0.05 s tick
+		seconds += 0.05;
 	}
 
+	/* Reached only via SIGKILL from M2's time-over handler (as in the
+	   original). */
+	munmap(addr, sharedmemLen);
 	return EXIT_SUCCESS;
 }
