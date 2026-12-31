@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <mqueue.h>
@@ -50,7 +51,7 @@ int main(int argc, char *argv[]) {
 
 	/* Request to the parent process (MsgSend with reply buffer). */
 	request req{};
-	std::strncpy(req.reply_mq, myq.c_str(), sizeof req.reply_mq - 1);
+	std::snprintf(req.reply_mq, sizeof req.reply_mq, "%s", myq.c_str());
 	std::snprintf(req.text, sizeof req.text, "%s sending request",
 			pname.c_str());
 
@@ -86,7 +87,7 @@ int main(int argc, char *argv[]) {
 
 	/* "P?1 loaded" to P1, waiting for the acknowledgement. */
 	request req2{};
-	std::strncpy(req2.reply_mq, myq.c_str(), sizeof req2.reply_mq - 1);
+	std::snprintf(req2.reply_mq, sizeof req2.reply_mq, "%s", myq.c_str());
 	std::snprintf(req2.text, sizeof req2.text, "%s loaded", pname.c_str());
 
 	mqd_t p1 = mq_open(p1q.c_str(), O_WRONLY);
