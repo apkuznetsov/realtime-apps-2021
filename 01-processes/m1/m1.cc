@@ -1,87 +1,101 @@
-﻿#include <cstdlib>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
-#include <stdlib.h>
-#include <sys/neutrino.h>
+#include <libgen.h>
+#include <mqueue.h>
+#include <string>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <process.h>
-#include <string.h>
 
-/* Процесс M1 создаёт свой канал и, используя функцию семейства spawn*(),
- * запускает процессы М2 и М2,
- * передавая им в качестве аргумента chid своего канала,
- * затем переходит в состояние приёма сообщений по своему каналу. */
-int main(int argc, char *argv[]) {
-    const char *MODULE_2_PATH = "/home/host/m2/x86/o/m2";
+/* Lab 1 (POSIX port): P1 creates its message queue, spawns processes P2 and
+   P3 (module m2) passing the queue name as argv[1] and the process number as
+   argv[2], then receives two "loaded" messages, acknowledges each sender and
+   terminates. QNX channels/MsgSend/MsgReceive/MsgReply are replaced with
+   POSIX message queues (mqueue); the process topology is 1:1 with the
+   original (see m1_qnx.cc). */
 
-    /* Создание канала.
-     * flags - набор флагов свойств канала,
-     * 0 – устанавливает свойства по умолчанию */
-    int chid = ChannelCreate(0);
-    std::cout << "P1" << " running with chid = " << chid << std::endl;
+struct request { // client request: reply-to queue + text
+	char reply_mq[64];
+	char text[64];
+};
+struct ack { // server reply: echo of the request text
+	char text[64];
+};
 
-    // Преобразование числа в Си-строку
-    char buffer[20];
-    const char *strChid = itoa(chid, buffer, 10);
+/* Execv the sibling binary <name> from the directory of this executable,
+   passing argv: <name>, queue, number (analog of QNX spawnl P_NOWAIT). */
+static pid_t spawn_sibling(const char *name, const std::string &queue,
+		const std::string &num) {
+	char self[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+	if (n <= 0)
+		return -1;
+	self[n] = '\0';
+	std::string path = std::string(dirname(self)) + "/" + name;
 
-    /* Вызов дочерних процессов.
-     * Функции семейства spawn*() способны
-     * создавать новый (дочерний) процесс со своим pid,
-     * параллельно выполняющийся вместе с родительским процессом.
-     *
-     * P_NOWAIT – родительский процесс не блокируется,
-     * выполняется параллельно с дочерним процессом
-     * и должен ожидать завершения дочернего процесса.
-     * path – пусть к .exe
-     *
-     * В случае ошибки возвращается -1 (устанавливается errno). */
-    int p2pid = spawnl(P_NOWAIT, MODULE_2_PATH, MODULE_2_PATH, strChid, "2",
-                       NULL);
-    if (p2pid < 0)
-        std::cout << "P2 spawn error" << std::endl;
+	pid_t pid = fork();
+	if (pid == 0) {
+		// execv: argv[0] is the program name itself (no QNX-style duplicate)
+		char *argv[] = { (char *) path.c_str(), (char *) queue.c_str(),
+				(char *) num.c_str(), nullptr };
+		execv(path.c_str(), argv);
+		_exit(127); // exec failed
+	}
+	return pid;
+}
 
-    int p3pid = spawnl(P_NOWAIT, MODULE_2_PATH, MODULE_2_PATH, strChid, "3",
-                       NULL);
-    if (p3pid < 0)
-        std::cout << "P3 spawn error" << std::endl;
+int main() {
+	std::string p1q = "/rt2021_p1_" + std::to_string(getpid());
 
-    /* Приём сообщения.
-     * Процесс-сервер должен принять сообщение и послать ответ клиенту.
-     *
-     * Если сообщение уже было в канале, когда нить сервера вызывает MsgReceive(),
-     * то оно немедленно копируется ядром в адресное пространство сервера.
-     * Если сообщения в канале нет, то принимающая сообщение нить сервера
-     * переходит в RECEIVE-блокированное состояние,
-     * ожидая пока сообщение от клиента не поступит в канал.
-     * При получении сообщения нить переходит в
-     * состояние готовности к выполнению (READY).
-     *
-     * Получив сообщение от клиента сервер должен послать ему ответное сообщение.
-     * При этом нить должна находится в REPLY-блокированном состоянии.
-     * Ответ может послать любая нить сервера.
-     * Важно только, чтобы на каждое
-     * принятое сервером сообщение следовал бы ответ и только один.
-     * Выполнение функции MsgSend(), вызванной нитью клиента,
-     * которой соответствует rcvid, завершается разблокированием нити
-     * и возвратом функцией MsgSend() значения статуса, заданного сервером
-     * в аргументе status при выполнении функции MsgReply().
-     *
-     * Функция MsgReply() не блокирует нить сервера,
-     * передача ответа выполняется немедленно. */
-    int rcvid = -1; // ссылка на нить клиента
-    char msg[512]; // буфер приема сообщения
-    _msg_info info; // информация о сообщении
+	mq_attr attr;
+	attr.mq_flags = 0;
+	attr.mq_maxmsg = 8;
+	attr.mq_msgsize = sizeof(request);
+	attr.mq_curmsgs = 0;
 
-    int msgCounter = 0;
-    while (msgCounter < 2) { // получить два сообщения
-        rcvid = MsgReceive(chid, msg, sizeof(msg), &info); // получить сообщение
-        if (rcvid == -1)
-            std::cout << "P1 msg receive error" << std::endl;
-        else
-            std::cout << msg << std::endl;
-        MsgReply(rcvid, 0, msg, sizeof(msg)); // посылка ответа клиенту
-        msgCounter++;
-    }
+	/* Creating the own queue. */
+	mqd_t q1 = mq_open(p1q.c_str(), O_CREAT | O_RDWR, 0600, &attr);
+	if (q1 == (mqd_t) -1) {
+		std::cout << "P1 queue create error" << std::endl;
+		return EXIT_FAILURE;
+	}
+	std::cout << "P1 running with mq " << p1q << std::endl;
 
-    std::cout << "P1 OK" << std::endl;
-    return EXIT_SUCCESS;
+	/* Launching the child processes P2 and P3 (module m2). */
+	pid_t p2pid = spawn_sibling("m2", p1q, "2");
+	if (p2pid <= 0)
+		std::cout << "P2 spawn error" << std::endl;
+	pid_t p3pid = spawn_sibling("m2", p1q, "3");
+	if (p3pid <= 0)
+		std::cout << "P3 spawn error" << std::endl;
+
+	/* Receiving two messages and answering every request exactly once
+	   (the MsgReceive/MsgReply loop of the original). */
+	int msgCounter = 0;
+	while (msgCounter < 2) {
+		request req;
+		ssize_t r = mq_receive(q1, (char *) &req, sizeof req, nullptr);
+		if (r < 0) {
+			std::cout << "P1 msg receive error" << std::endl;
+			break;
+		}
+		std::cout << req.text << std::endl;
+
+		mqd_t cr = mq_open(req.reply_mq, O_WRONLY);
+		if (cr != (mqd_t) -1) {
+			ack a{};
+			std::strncpy(a.text, req.text, sizeof a.text - 1);
+			mq_send(cr, (const char *) &a, sizeof a, 0);
+			mq_close(cr);
+		}
+		msgCounter++;
+	}
+
+	std::cout << "P1 OK" << std::endl;
+
+	mq_close(q1);
+	mq_unlink(p1q.c_str());
+	return EXIT_SUCCESS;
 }
