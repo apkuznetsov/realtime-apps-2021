@@ -1,0 +1,6 @@
+Real-Time Applications course labs
+Copyright 2021-2026 Andrey Kuznetsov
+
+The assignments in labs 01-03 were originally written in 2021 for the QNX
+Neutrino operating system (graded sources preserved as *_qnx.cc) and were
+reworked as POSIX/Linux ports in December 2026 by the same author.
