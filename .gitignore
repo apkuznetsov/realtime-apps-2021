@@ -30,3 +30,18 @@
 *.exe
 *.out
 *.app
+
+# QNX build output (ELF artifacts live in GitHub Release, not in git)
+**/x86/o/
+**/x86/o-g/
+
+# Linux build output (per-lab)
+bin/
+*/bin/trend
+trend
+
+# archives / agent scratch
+*.zip
+*.tar.gz
+.dsh*
+.kilo*

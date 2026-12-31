@@ -1,31 +1,53 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
-int counter1 = 0;
-int counter2 = 0;
+/* 463: count SIGUSR1/SIGUSR2 deliveries, print both counters on SIGTERM. */
+static volatile sig_atomic_t counter1 = 0;
+static volatile sig_atomic_t counter2 = 0;
 
-void increment_counter1()
+static void increment_counter1(int signo)
 {
+    (void)signo;
     counter1 += 1;
 }
 
-void increment_counter2()
+static void increment_counter2(int signo)
 {
+    (void)signo;
     counter2 += 1;
 }
 
-void exit_program()
+static void exit_program(int signo)
 {
-    printf("%d %d\n", counter1, counter2);
-    exit(0);
+    (void)signo;
+    /* async-signal-safe output: write(2) + _exit(2), no stdio */
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "%d %d\n",
+                     (int)counter1, (int)counter2);
+    ssize_t written = write(STDOUT_FILENO, buf, (size_t) n);
+    (void) written;
+    _exit(0);
 }
 
-int main()
+int main(void)
 {
-    signal(SIGUSR1, increment_counter1);
-    signal(SIGUSR2, increment_counter2);
-    signal(SIGTERM, exit_program);
+    struct sigaction sa;
 
-    while (1) {}
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    sa.sa_handler = increment_counter1;
+    sigaction(SIGUSR1, &sa, NULL);
+
+    sa.sa_handler = increment_counter2;
+    sigaction(SIGUSR2, &sa, NULL);
+
+    sa.sa_handler = exit_program;
+    sigaction(SIGTERM, &sa, NULL);
+
+    while (1) {
+        pause(); /* woken by handled signals; no busy spin */
+    }
 }

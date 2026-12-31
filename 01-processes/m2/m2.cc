@@ -1,57 +1,101 @@
-﻿#include <cstdlib>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
-#include <stdlib.h>
-#include <sys/neutrino.h>
-#include <unistd.h>
-#include <process.h>
-#include <string.h>
+#include <libgen.h>
+#include <mqueue.h>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
-/* Процесс M2 создаёт свой канал и, используя функцию семейства spawn*(),
- * запускает процесс М3, передавая в качестве аргумента chid своего канала,
- * затем переходит в состояние приёма сообщений по созданному каналу.
- *
- * Процесс Р?(М2) после ответа на запрос процесса Р?(М3)
- * выводит на терминал "Р? ОК" и терминируется. */
+/* Lab 1 (POSIX port): P2/P3 (module m2) create their own queue, spawn the
+   child process (module m3) passing the queue name, wait for the single
+   request from the child, answer it with the P1 queue name, print "P? OK"
+   and terminate. Analog of m2_qnx.cc with the same topology. */
+
+struct request { // child request: reply-to queue + text
+	char reply_mq[64];
+	char text[64];
+};
+struct p1info { // answer to the child: P1 queue name
+	char p1_mq[64];
+};
+
+static pid_t spawn_sibling(const char *name, const std::string &queue,
+		const std::string &num) {
+	char self[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+	if (n <= 0)
+		return -1;
+	self[n] = '\0';
+	std::string path = std::string(dirname(self)) + "/" + name;
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		// execv: argv[0] is the program name itself (no QNX-style duplicate)
+		char *argv[] = { (char *) path.c_str(), (char *) queue.c_str(),
+				(char *) num.c_str(), nullptr };
+		execv(path.c_str(), argv);
+		_exit(127);
+	}
+	return pid;
+}
+
 int main(int argc, char *argv[]) {
-	const char* MODULE_3_PATH = "/home/host/m3/x86/o/m3";
+	if (argc < 3) {
+		std::cout << "usage: m2 <p1_mq> <number>" << std::endl;
+		return EXIT_FAILURE;
+	}
 
+	std::string grandparentMq = argv[1]; // P1 queue name
 	std::string pnum = argv[2];
 	std::string pname = "P" + pnum;
 
-	int grandparentChid = atoi(argv[1]); // id канала родительского процесса
+	std::string myq = "/rt2021_" + pname + "_" + std::to_string(getpid());
 
-	int chid = ChannelCreate(0); // создание канала
-	std::cout << pname << " running with chid = " << chid << std::endl;
+	mq_attr attr;
+	attr.mq_flags = 0;
+	attr.mq_maxmsg = 8;
+	attr.mq_msgsize = sizeof(request);
+	attr.mq_curmsgs = 0;
 
-	// Преобразование числа в Си-строку
-	char buffer[20];
-	const char* strChid = itoa(chid, buffer, 10);
+	mqd_t q = mq_open(myq.c_str(), O_CREAT | O_RDWR, 0600, &attr);
+	if (q == (mqd_t) -1) {
+		std::cout << pname << " queue create error" << std::endl;
+		return EXIT_FAILURE;
+	}
+	std::cout << pname << " running with mq " << myq << std::endl;
 
-	// Вызов дочернего процесса
-	int childPid = spawnl(P_NOWAIT, MODULE_3_PATH, MODULE_3_PATH, strChid,
-			argv[2], NULL);
-	if (childPid < 0)
+	/* Launching the child process (module m3). */
+	pid_t childPid = spawn_sibling("m3", myq, pnum);
+	if (childPid <= 0)
 		std::cout << pname << "1 spawn error" << std::endl;
 
-	// Приём сообщения
-	int rcvid = -1; // ссылка на нить клиента
-	char msg[512]; // буфер приёма сообщения
-	_msg_info info; // информация о сообщении
+	/* Receiving the single request and answering with the P1 queue name
+	   (the MsgReceive/MsgReply pair of the original). */
+	request req;
+	bool got = false;
+	for (int attempt = 0; attempt < 3 && !got; attempt++) {
+		ssize_t r = mq_receive(q, (char *) &req, sizeof req, nullptr);
+		if (r >= 0) {
+			got = true;
+			std::cout << req.text << std::endl;
 
-	int replyMsg[2]; // буфер ответа
-	replyMsg[0] = grandparentChid; // chid P1
-	replyMsg[1] = getppid(); // pid P1
-
-	while (rcvid == -1) { // получить одно сообщение
-		rcvid = MsgReceive(chid, msg, sizeof(msg), &info); // получить сообщение
-		if (rcvid == -1)
-			std::cout << pname << " msg receive error" << std::endl;
-		else
-			std::cout << msg << std::endl;
-		MsgReply(rcvid, 0, replyMsg, sizeof(replyMsg)); // посылка ответа клиенту
+			mqd_t cr = mq_open(req.reply_mq, O_WRONLY);
+			if (cr != (mqd_t) -1) {
+				p1info rp{};
+				std::strncpy(rp.p1_mq, grandparentMq.c_str(),
+						sizeof rp.p1_mq - 1);
+				mq_send(cr, (const char *) &rp, sizeof rp, 0);
+				mq_close(cr);
+			}
+		}
 	}
 
 	std::cout << pname << " OK" << std::endl;
-	return EXIT_SUCCESS;
+
+	mq_close(q);
+	mq_unlink(myq.c_str());
+	return got ? EXIT_SUCCESS : EXIT_FAILURE;
 }
