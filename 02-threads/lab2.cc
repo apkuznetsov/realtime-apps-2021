@@ -1,36 +1,51 @@
 #include <cstdlib>
 #include <iostream>
-#include <string.h>
 #include <semaphore.h>
+#include <string.h>
 #include <pthread.h>
 
-// Семафор для согласования M и T1
-sem_t SEMAPHORE;
-// Условная переменная и мутекс для согласования T1 и T2
+/* Lab 2: one process, three threads — M(main), T1(F1), T2(F2) jointly build
+   "Text0, Text1, Text2.\n" using the three synchronization methods required
+   by the assignment: unnamed semaphores, condition variable, join.
+
+   Synchronization protocol (deadlock-free by construction):
+   - SEM_START: M -> T1, "write your part" (posted once by M, waited by T1);
+   - SEM_DONE : T1 -> M, "my part is finished" (posted once by T1, waited by M);
+   - COND_VAR : T1 -> T2, "you may write" (single waiter T2, signaled once);
+   - M joins (attaches to) T2, then to T1.
+   The original version used one unnamed semaphore in both directions: the
+   thread that posts immediately waits on the same object can consume its own
+   post (lost rendezvous) — at -O2 this deadlocked reproducibly on Linux. */
+sem_t SEM_START;
+sem_t SEM_DONE;
 pthread_mutex_t COND_MUTEX;
 pthread_cond_t COND_VAR;
 bool HAS_T1_FINISHED = false;
-// Индекс вписывания символа в текст.
+
+// Write index into the shared text.
 int TEXT_INDEX_FOR_SYMBOL = 0;
 
-// "Вписывание" символа в конец текста
+// Simulated time of writing one symbol (volatile: survives optimization).
+static const int FAKE_WRITE_DELAY = 1000;
+
+// Append one symbol to the end of the shared text.
 void append_symbol_to_text(char* text, char symbol) {
-	// Ждём тысячу итераций
-	for (int i = 0; i < 1000; i++)
-		;
-	// Индекс от начала текста, затем разыменование указателя
-	*(text + TEXT_INDEX_FOR_SYMBOL) = symbol;
+	volatile int burn = 0;
+	for (int i = 0; i < FAKE_WRITE_DELAY; i++)
+		burn += i;
+	(void) burn;
+	text[TEXT_INDEX_FOR_SYMBOL] = symbol;
 }
 
 void* t1_func(void* args) {
 	char* text = (char*) args;
 	const char T1_TEXT[] = "Text1, ";
 
-	// T1 ждёт, когда M увеличит счётчик, чтобы вписать свою строку
+	// T1 waits for the M permission to write its part.
 	std::cout << "T1 waiting M" << std::endl;
-	sem_wait(&SEMAPHORE);
+	sem_wait(&SEM_START);
 
-	// Захват мутекса для согласования с T2
+	// The mutex keeps the T2 condition protocol intact.
 	pthread_mutex_lock(&COND_MUTEX);
 
 	std::cout << "T1 writing" << std::endl;
@@ -38,100 +53,91 @@ void* t1_func(void* args) {
 		append_symbol_to_text(text, T1_TEXT[i]);
 		TEXT_INDEX_FOR_SYMBOL++;
 	}
-	// Текущая нить закончила ввод своих символов.
-	// Увеличить счётчик семафора на 1 для согласования хода нити с нитью M
-	sem_post(&SEMAPHORE);
+	// T1 is done: tell M (second semaphore, one-way).
+	sem_post(&SEM_DONE);
 
-	// Освобождение мутекса для T2
+	// Release T2: flag under the mutex, then signal its single waiter.
 	HAS_T1_FINISHED = true;
-	// Отправка уведомления по условной переменной
 	pthread_cond_signal(&COND_VAR);
 	pthread_mutex_unlock(&COND_MUTEX);
 
-	// Оповещение о конце работы F1
 	std::cout << "T1 ending" << std::endl;
-	return EXIT_SUCCESS;
+	return nullptr;
 }
 
 void* t2_func(void* args) {
 	char* text = (char*) args;
-	const char T2_TEXT[] = "Text2.\n\0";
+	const char T2_TEXT[] = "Text2.\n";
 
-	// T2 ждёт, когда T1 освободит мутекс
+	// T2 waits until T1 has written its part.
 	std::cout << "T2 waiting T1" << std::endl;
 	pthread_mutex_lock(&COND_MUTEX);
-	// Ждать, пока T1 нить не закончит запись
 	while (!HAS_T1_FINISHED) {
 		pthread_cond_wait(&COND_VAR, &COND_MUTEX);
 	}
 
 	std::cout << "T2 writing" << std::endl;
-	for (unsigned int i = 0; i < strlen(T2_TEXT) + 1; i++) {
+	for (unsigned int i = 0; i < strlen(T2_TEXT); i++) {
 		append_symbol_to_text(text, T2_TEXT[i]);
 		TEXT_INDEX_FOR_SYMBOL++;
 	}
-	// Отправка уведомления по условной переменной
-	pthread_cond_signal(&COND_VAR);
+	// Terminator.
+	append_symbol_to_text(text, '\0');
+	TEXT_INDEX_FOR_SYMBOL++;
+
 	pthread_mutex_unlock(&COND_MUTEX);
 
 	std::cout << "T2 ending" << std::endl;
-	return EXIT_SUCCESS;
+	return nullptr;
 }
 
-int main(int argc, char *argv[]) {
-	// "Общая" строка трёх нитей.
-	// В конце программы должна содержать "Text0, Text1, Text2.\n".
-	// 22 символов, потому что вместе с признаком конца строки '\0'.
+int main(void) {
+	/* Shared text of the three threads: "Text0, Text1, Text2.\n\0" —
+	   22 significant chars, the buffer is kept with a margin. */
 	char text[100];
 
-	// Создание семафора.
-	// 0 – семафор не разделяется нитями других процессов,
-	// 0 – значение семафора.
-	sem_init(&SEMAPHORE, 0, 0);
-	// Создание мутекса и условной переменной
+	sem_init(&SEM_START, 0, 0);
+	sem_init(&SEM_DONE, 0, 0);
 	pthread_mutex_init(&COND_MUTEX, NULL);
 	pthread_cond_init(&COND_VAR, NULL);
 
-	// Создание и запуск нити T1
-	pthread_t t2_thread;
-	pthread_create(&t2_thread, NULL, (void*(*)(void*)) t2_func, (void*) text);
+	// Start T1 first, then T2 (as the method description states).
 	pthread_t t1_thread;
-	pthread_create(&t1_thread, // дескриптор нити
-			NULL, // атрибутная запись
-			(void*(*)(void*)) t1_func, // функция нити
-			(void*) text); // аргументы функции нити
-	// Создание и запуск нити T2
+	pthread_create(&t1_thread, // thread descriptor
+			NULL,            // attributes
+			t1_func,         // thread function
+			(void*) text);   // function argument
+	pthread_t t2_thread;
+	pthread_create(&t2_thread, NULL, t2_func, (void*) text);
 
-
-	// Символы, которые должна вписать в text текущая нить main
+	// The characters the main thread writes itself: "Text0, ".
 	const char M_TEXT[] = "Text0, ";
-	// Запись символов в текст нитью M.
-	// Цикл по кол-ву символов в M_TEXT ("Text0, ")
 	std::cout << "M writing" << std::endl;
 	for (unsigned int i = 0; i < strlen(M_TEXT); i++) {
 		append_symbol_to_text(text, M_TEXT[i]);
-		// В след. раз вписать в след. позицию
 		TEXT_INDEX_FOR_SYMBOL++;
 	}
-	// Текущая нить закончила ввод своих символов,
-	// увеличить счётчик семафора на 1
-	sem_post(&SEMAPHORE);
+	// Permission for T1 to continue.
+	sem_post(&SEM_START);
 
-	// M ждёт, когда T1 впишет свои символы
+	// M waits for T1 to finish its part.
 	std::cout << "M waiting T1" << std::endl;
-	sem_wait(&SEMAPHORE);
-	// Удалить семафор
-	sem_destroy(&SEMAPHORE);
+	sem_wait(&SEM_DONE);
 
-	// М ждёт, когда T2 впишет символы,
-	// согласование M и T2
+	// M attaches to T2 (and then to T1).
 	void *value_ret;
 	std::cout << "M waiting T2" << std::endl;
 	pthread_join(t2_thread, &value_ret);
+	pthread_join(t1_thread, &value_ret);
 
-	// Вывод результата согласованной работы трёх нитей
+	// Result of the coordinated work of the three threads.
 	std::cout << text << std::endl;
-	// Оповещение о конце работы нити M
 	std::cout << "M ending" << std::endl;
+
+	// All threads are finished — destroy the synchronization objects.
+	sem_destroy(&SEM_START);
+	sem_destroy(&SEM_DONE);
+	pthread_cond_destroy(&COND_VAR);
+	pthread_mutex_destroy(&COND_MUTEX);
 	return EXIT_SUCCESS;
 }
